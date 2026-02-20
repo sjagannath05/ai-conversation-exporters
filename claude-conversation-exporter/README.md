@@ -162,10 +162,11 @@ Custom colors are applied on top of the selected theme, so you only need to spec
 
 ### Automatic Export (Recommended)
 
-Conversations are automatically exported when you:
-- Press `Ctrl+C` to exit
+Conversations are automatically exported when you end the session gracefully:
 - Type `/exit`
-- Close the terminal
+- Type `exit`
+
+> **Important:** The `SessionEnd` hook is only triggered on **graceful exits**. If you close the terminal, press `Ctrl+C`, or the session crashes, the hook will **not** fire and the conversation will not be exported. See [Shell Wrapper (Ctrl+C Support)](#shell-wrapper-ctrlc-support) below for a workaround.
 
 ### Manual Export
 
@@ -210,6 +211,115 @@ open <project>/artifacts/conversations/*.html
 
 # Or check the index
 cat <project>/artifacts/conversations/sessions_index.md
+```
+
+### Shell Wrapper (Ctrl+C Support)
+
+The `SessionEnd` hook only fires on graceful exits (`/exit` or `exit`). If you frequently use **Ctrl+C** or close the terminal to end sessions, you can add a shell wrapper function that automatically exports conversations **regardless of how the session ends**.
+
+The wrapper runs the real `claude` binary, then after it exits (for any reason), it finds the latest session transcript and pipes it to the export script. The exporter handles deduplication, so if the `SessionEnd` hook already ran (on clean exit), it simply updates the same file.
+
+#### Zsh (macOS)
+
+Add this to your `~/.zshrc`:
+
+```zsh
+# Claude Code wrapper - auto-export conversation on ANY exit (including Ctrl+C)
+claude() {
+  command claude "$@"
+  local exit_code=$?
+
+  # Skip export for non-interactive usage (e.g. claude -p "prompt", claude --help)
+  local should_export=true
+  for arg in "$@"; do
+    case "$arg" in
+      -p|--print|--help|-h|--version|-v) should_export=false; break ;;
+    esac
+  done
+
+  if $should_export; then
+    local project_dir="$(pwd)"
+    local encoded_path=$(echo "$project_dir" | tr '/' '-')
+    local sessions_dir="$HOME/.claude/projects/$encoded_path"
+
+    if [ -d "$sessions_dir" ]; then
+      local latest_session=$(ls -t "$sessions_dir"/*.jsonl 2>/dev/null | head -1)
+      if [ -n "$latest_session" ]; then
+        local session_id=$(basename "$latest_session" .jsonl)
+        echo "{\"session_id\": \"$session_id\", \"transcript_path\": \"$latest_session\", \"cwd\": \"$project_dir\", \"hook_event_name\": \"SessionEnd\", \"reason\": \"shell_wrapper\"}" | \
+          python3 ~/.claude/hooks/export-conversation.py 2>/dev/null &
+        disown 2>/dev/null
+      fi
+    fi
+  fi
+
+  return $exit_code
+}
+```
+
+Then reload your shell:
+```bash
+source ~/.zshrc
+```
+
+#### Bash (Linux)
+
+Add this to your `~/.bashrc`:
+
+```bash
+# Claude Code wrapper - auto-export conversation on ANY exit (including Ctrl+C)
+claude() {
+  command claude "$@"
+  local exit_code=$?
+
+  # Skip export for non-interactive usage (e.g. claude -p "prompt", claude --help)
+  local should_export=true
+  for arg in "$@"; do
+    case "$arg" in
+      -p|--print|--help|-h|--version|-v) should_export=false; break ;;
+    esac
+  done
+
+  if $should_export; then
+    local project_dir="$(pwd)"
+    local encoded_path=$(echo "$project_dir" | tr '/' '-')
+    local sessions_dir="$HOME/.claude/projects/$encoded_path"
+
+    if [ -d "$sessions_dir" ]; then
+      local latest_session=$(ls -t "$sessions_dir"/*.jsonl 2>/dev/null | head -1)
+      if [ -n "$latest_session" ]; then
+        local session_id=$(basename "$latest_session" .jsonl)
+        echo "{\"session_id\": \"$session_id\", \"transcript_path\": \"$latest_session\", \"cwd\": \"$project_dir\", \"hook_event_name\": \"SessionEnd\", \"reason\": \"shell_wrapper\"}" | \
+          python3 ~/.claude/hooks/export-conversation.py 2>/dev/null &
+        disown 2>/dev/null
+      fi
+    fi
+  fi
+
+  return $exit_code
+}
+```
+
+Then reload your shell:
+```bash
+source ~/.bashrc
+```
+
+#### How the Wrapper Works
+
+1. `command claude "$@"` runs the real `claude` binary (bypasses the function to avoid recursion)
+2. After `claude` exits — whether via `/exit`, `Ctrl+C`, terminal close, or crash — the shell continues
+3. It finds the latest `.jsonl` session file for the current project under `~/.claude/projects/`
+4. Constructs the same JSON payload the `SessionEnd` hook uses and pipes it to `export-conversation.py`
+5. Runs in background (`& disown`) so you get your prompt back immediately
+6. The exporter's built-in deduplication ensures no duplicate files on clean exits
+
+#### Using a Python Virtual Environment
+
+If your system uses a virtual environment for Python (e.g. `~/my_venv/`), replace the `python3` call with the full path:
+
+```bash
+          ~/my_venv/bin/python ~/.claude/hooks/export-conversation.py 2>/dev/null &
 ```
 
 ## Output Structure
