@@ -9,20 +9,23 @@ A collection of tools to export conversations from AI coding assistants to beaut
 | [Claude Conversation Exporter](./claude-conversation-exporter/) | Claude Code CLI | **Automatic** (SessionEnd hook) + Manual |
 | [Codex Conversation Exporter](./codex-conversation-exporter/) | OpenAI Codex CLI | **Manual** (skill/CLI) |
 | [OpenClaw Conversation Exporter](./openclaw-conversation-exporter/) | OpenClaw Agents | **Manual** + Cron automation |
+| [Hermes Conversation Exporter](./hermes-conversation-exporter/) | Hermes Agent | **Manual** + Cron automation |
 
 ### Feature Comparison
 
-| Feature | Claude | Codex | OpenClaw |
-|---------|:------:|:-----:|:--------:|
-| Auto-export on session end | Yes | - | Cron |
-| Manual export command | `/export-conversation` | `$codex-export` | `openclaw-export` |
-| Batch export all sessions | Yes | - | Yes |
-| Output formats | HTML | MD, HTML, or both | HTML |
-| Multi-agent support | - | - | Yes |
-| Session resumption tracking | Yes | - | - |
-| Session index file | Yes | - | - |
-| Token usage statistics | Yes | Yes | Yes |
-| 10 built-in themes | Yes | Yes | Auto dark/light |
+| Feature | Claude | Codex | OpenClaw | Hermes |
+|---------|:------:|:-----:|:--------:|:------:|
+| Auto-export on session end | Yes | - | Cron | Cron |
+| Manual export command | `/export-conversation` | `$codex-export` | `openclaw-export` | `hermes-export` |
+| Batch export all sessions | Yes | - | Yes | Yes |
+| Output formats | HTML | MD, HTML, or both | HTML | HTML |
+| Multi-agent support | - | - | Yes | Yes (profiles) |
+| Session resumption tracking | Yes | - | - | - |
+| Session index file | Yes | - | - | Yes |
+| Token usage statistics | Yes | Yes | Yes | Yes |
+| Reasoning/thinking blocks | - | - | - | Yes |
+| Cost tracking | - | - | - | Yes |
+| 10 built-in themes | Yes | Yes | Auto dark/light | Yes |
 
 ## Features
 
@@ -85,6 +88,25 @@ python3 ~/.codex/skills/codex-export/scripts/export_codex_session.py --latest
 
 Options: `--format md|html|both`, `--output <dir>`, `--session <id|path>`
 
+### Hermes Agent
+
+```bash
+cd hermes-conversation-exporter
+./install.sh
+```
+
+**Manual export** - run from CLI:
+
+```bash
+hermes-export                          # Export all sessions
+hermes-export --since today            # Export today's sessions
+hermes-export --platform telegram      # Export Telegram sessions only
+hermes-export --session <session-id>   # Export a specific session
+hermes-export --index                  # Generate sessions index
+```
+
+Options: `--since <date|today>`, `--platform <name>`, `--session <id>`, `--profile <name>`, `--output <dir>`, `--index`
+
 ## Configuration
 
 Both tools use JSON configuration files for customization:
@@ -93,6 +115,7 @@ Both tools use JSON configuration files for customization:
 |------|-----------------|
 | Claude | `~/.claude/conversation-export-config.json` |
 | Codex | `~/.codex/conversation-export-config.json` |
+| Hermes | `~/.hermes/conversation-export-config.json` |
 
 ### Example Configuration
 
@@ -185,7 +208,7 @@ Each export includes:
 
 - Python 3.7+
 - Bash shell
-- Claude Code CLI or OpenAI Codex CLI
+- Claude Code CLI, OpenAI Codex CLI, or Hermes Agent
 
 ## Uninstalling
 

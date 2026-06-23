@@ -1,0 +1,14 @@
+{
+  "user_name": "You",
+  "assistant_name": "Hermes",
+  "user_emoji": "👤",
+  "assistant_emoji": "🤖",
+  "theme": "auto",
+  "generate_summary": true,
+  "show_statistics": true,
+  "include_reasoning": true,
+  "include_tool_results": true,
+  "central_export_location": "~/hermes-export",
+  "max_tool_result_length": 2000,
+  "max_tool_input_length": 1000
+}
