@@ -8,24 +8,25 @@ A collection of tools to export conversations from AI coding assistants to beaut
 |------|--------------|---------------|
 | [Claude Conversation Exporter](./claude-conversation-exporter/) | Claude Code CLI | **Automatic** (SessionEnd hook) + Manual |
 | [Codex Conversation Exporter](./codex-conversation-exporter/) | OpenAI Codex CLI | **Manual** (skill/CLI) |
+| [OpenCode Conversation Exporter](./opencode-conversation-exporter/) | OpenCode | **Automatic** (session.idle plugin, debounced) + Manual |
 | [OpenClaw Conversation Exporter](./openclaw-conversation-exporter/) | OpenClaw Agents | **Manual** + Cron automation |
 | [Hermes Conversation Exporter](./hermes-conversation-exporter/) | Hermes Agent | **Manual** + Cron automation |
 
 ### Feature Comparison
 
-| Feature | Claude | Codex | OpenClaw | Hermes |
-|---------|:------:|:-----:|:--------:|:------:|
-| Auto-export on session end | Yes | - | Cron | Cron |
-| Manual export command | `/export-conversation` | `$codex-export` | `openclaw-export` | `hermes-export` |
-| Batch export all sessions | Yes | - | Yes | Yes |
-| Output formats | HTML | MD, HTML, or both | HTML | HTML |
-| Multi-agent support | - | - | Yes | Yes (profiles) |
-| Session resumption tracking | Yes | - | - | - |
-| Session index file | Yes | - | - | Yes |
-| Token usage statistics | Yes | Yes | Yes | Yes |
-| Reasoning/thinking blocks | - | - | - | Yes |
-| Cost tracking | - | - | - | Yes |
-| 10 built-in themes | Yes | Yes | Auto dark/light | Yes |
+| Feature | Claude | Codex | OpenCode | OpenClaw | Hermes |
+|---------|:------:|:-----:|:--------:|:--------:|:------:|
+| Auto-export on session end | Yes | - | Debounced | Cron | Cron |
+| Manual export command | `/export-conversation` | `$codex-export` | `opencode-export` | `openclaw-export` | `hermes-export` |
+| Batch export all sessions | Yes | - | Yes | Yes | Yes |
+| Output formats | HTML | MD, HTML, or both | MD, HTML, or both | HTML | HTML |
+| Multi-agent support | - | - | - | Yes | Yes (profiles) |
+| Session resumption tracking | Yes | - | - | - | - |
+| Session index file | Yes | - | Yes | - | Yes |
+| Token usage statistics | Yes | Yes | Yes | Yes | Yes |
+| Reasoning/thinking blocks | - | - | Yes | - | Yes |
+| Cost tracking | - | - | Yes | - | Yes |
+| 10 built-in themes | Yes | Yes | Yes | Auto dark/light | Yes |
 
 ## Features
 
@@ -88,6 +89,25 @@ python3 ~/.codex/skills/codex-export/scripts/export_codex_session.py --latest
 
 Options: `--format md|html|both`, `--output <dir>`, `--session <id|path>`
 
+### OpenCode
+
+```bash
+cd opencode-conversation-exporter
+./install.sh
+```
+
+**Manual export only** - ask OpenCode to export the current session, or run directly from CLI:
+
+```bash
+python3 ~/.config/opencode/skills/opencode-export/scripts/export_opencode_session.py --latest
+python3 ~/.config/opencode/skills/opencode-export/scripts/export_opencode_session.py --session <id>
+python3 ~/.config/opencode/skills/opencode-export/scripts/export_opencode_session.py --all --limit 10
+python3 ~/.config/opencode/skills/opencode-export/scripts/export_opencode_session.py --since today
+python3 ~/.config/opencode/skills/opencode-export/scripts/export_opencode_session.py --index
+```
+
+Options: `--latest`, `--session <id>`, `--all`, `--since <date|today>`, `--project <substring>`, `--limit <n>`, `--index`, `--format md|html|both`, `--output <dir>`, `--db <path>`
+
 ### Hermes Agent
 
 ```bash
@@ -115,6 +135,7 @@ Both tools use JSON configuration files for customization:
 |------|-----------------|
 | Claude | `~/.claude/conversation-export-config.json` |
 | Codex | `~/.codex/conversation-export-config.json` |
+| OpenCode | `~/.config/opencode/conversation-export-config.json` |
 | Hermes | `~/.hermes/conversation-export-config.json` |
 
 ### Example Configuration
@@ -185,12 +206,12 @@ Each export includes:
 │   AI CLI Tool   │────▶│  Hook/Skill  │────▶│  Export Script  │
 │ (Claude/Codex)  │     │   Trigger    │     │    (Python)     │
 └─────────────────┘     └──────────────┘     └─────────────────┘
-                                                      │
-                                                      ▼
-                                             ┌─────────────────┐
-                                             │   HTML Output   │
-                                             │  with Themes    │
-                                             └─────────────────┘
+                                                       │
+                                                       ▼
+                                              ┌─────────────────┐
+                                              │   HTML Output   │
+                                              │  with Themes    │
+                                              └─────────────────┘
 ```
 
 ### Claude Exporter
@@ -204,11 +225,17 @@ Each export includes:
 - Reads JSONL transcripts from `~/.codex/sessions/`
 - Supports multiple output formats (HTML, Markdown, or both)
 
+### OpenCode Exporter
+- **Manual only**: `opencode-export` skill or CLI script
+- Reads the SQLite database at `~/.local/share/opencode/opencode.db` (read-only)
+- Joins `session` / `message` / `part` tables; renders reasoning, tool, and patch parts
+- Supports multiple output formats (HTML, Markdown, or both) and a sessions index
+
 ## Requirements
 
 - Python 3.7+
 - Bash shell
-- Claude Code CLI, OpenAI Codex CLI, or Hermes Agent
+- Claude Code CLI, OpenAI Codex CLI, OpenCode, or Hermes Agent
 
 ## Uninstalling
 
@@ -222,6 +249,13 @@ Each export includes:
 
 ```bash
 cd codex-conversation-exporter
+./uninstall.sh
+```
+
+### OpenCode
+
+```bash
+cd opencode-conversation-exporter
 ./uninstall.sh
 ```
 
