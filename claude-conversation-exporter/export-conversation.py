@@ -12,6 +12,7 @@ Features:
 - Dark/Light theme support
 - Auto-generated conversation summary
 - Central or per-project export locations
+- Subagent transcripts (Task tool flows) exported and linked from the main page
 """
 
 import json
@@ -20,6 +21,7 @@ import os
 import glob
 import html
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 from collections import Counter
@@ -1569,6 +1571,83 @@ def update_sessions_index(index_path, short_id, html_filename, jsonl_filename, t
             f.write(entry)
 
 
+def find_subagent_transcripts(transcript_path, session_id):
+    """Locate subagent transcript files for this session.
+
+    Subagent (Task tool) flows are NOT part of the main transcript; Claude Code
+    stores each one separately:
+
+        <project_dir>/<session_id>/subagents/agent-*.jsonl
+
+    where the main transcript is the sibling <project_dir>/<session_id>.jsonl.
+    Returns [] when the session spawned no subagents.
+    """
+    subagent_dir = Path(transcript_path).parent / session_id / "subagents"
+    if not subagent_dir.is_dir():
+        return []
+    return sorted(subagent_dir.glob("agent-*.jsonl"), key=lambda p: p.stat().st_mtime)
+
+
+def export_subagents(transcript_path, session_id, short_id, project_dir, output_dir, config):
+    """Export every subagent transcript to HTML + raw JSONL.
+
+    Files land in <output_dir>/<short_id>_subagents/ with deterministic names
+    (<agent_id>.html / .jsonl) so resumed sessions overwrite in place. Returns
+    a list of {agent_id, html, summary} dicts (html is relative to output_dir)
+    for linking from the main export. Never raises: a broken agent file is
+    reported to stderr and skipped.
+    """
+    agent_files = find_subagent_transcripts(transcript_path, session_id)
+    if not agent_files:
+        return []
+
+    sub_out = output_dir / f"{short_id}_subagents"
+    sub_out.mkdir(parents=True, exist_ok=True)
+
+    exported = []
+    for agent_path in agent_files:
+        agent_id = agent_path.stem  # e.g. agent-a8fcc0edebcbc2013
+        try:
+            html_content, summary = convert_to_html(
+                str(agent_path), project_dir, f"{session_id} / {agent_id}", config
+            )
+            html_name = f"{agent_id}.html"
+            with open(sub_out / html_name, 'w') as f:
+                f.write(html_content)
+            shutil.copy2(agent_path, sub_out / agent_path.name)
+            exported.append({
+                "agent_id": agent_id,
+                "html": f"{sub_out.name}/{html_name}",
+                "summary": summary,
+            })
+        except Exception as e:
+            print(f"Error exporting subagent {agent_path.name}: {e}", file=sys.stderr)
+    if exported:
+        print(f"Exported {len(exported)} subagent transcript(s) to: {sub_out}")
+    return exported
+
+
+def inject_subagent_section(html_content, exported):
+    """Append a 'Subagent transcripts' link list to the main page HTML."""
+    if not exported:
+        return html_content
+    items = ""
+    for e in exported:
+        label = e["summary"] or e["agent_id"]
+        items += (
+            f'<li><a href="{escape_html(e["html"])}">{escape_html(e["agent_id"])}</a>'
+            f' — {escape_html(label)}</li>\n'
+        )
+    section = (
+        '<div class="subagent-section">\n'
+        f'<h2>🤝 Subagent transcripts ({len(exported)})</h2>\n'
+        f'<ul>\n{items}</ul>\n</div>\n'
+    )
+    if "</body>" in html_content:
+        return html_content.replace("</body>", section + "</body>", 1)
+    return html_content + section
+
+
 def main():
     # Load configuration
     config = load_config()
@@ -1648,6 +1727,11 @@ def main():
         jsonl_filename = html_filename.replace('.html', '.jsonl')
         jsonl_path = output_dir / jsonl_filename
 
+        # Subagent flows live outside the main transcript — export them too
+        # and link them from the main page.
+        subagents = export_subagents(transcript_path, session_id, short_id, project_dir, output_dir, config)
+        html_content = inject_subagent_section(html_content, subagents)
+
         with open(html_path, 'w') as f:
             f.write(html_content)
         print(f"Exported conversation to: {html_path}")
@@ -1663,7 +1747,6 @@ def main():
         jsonl_path = output_dir / jsonl_filename
 
     try:
-        import shutil
         shutil.copy2(transcript_path, jsonl_path)
         print(f"Copied raw transcript to: {jsonl_path}")
     except Exception as e:
