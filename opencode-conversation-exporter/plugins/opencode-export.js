@@ -1,7 +1,8 @@
-// opencode-export plugin
+// opencode-export plugin (OpenCode 2 plugin API)
 //
-// Auto-exports OpenCode sessions to HTML/Markdown by listening for the
-// `session.idle` event and running the export script after a debounce delay.
+// Auto-exports OpenCode sessions to HTML/Markdown. Subscribes to the server
+// event stream for `session.idle` and runs the export script after a debounce
+// delay.
 //
 // Why debounce: OpenCode fires `session.idle` after every assistant turn, not
 // on session exit. To approximate "export on session end" without a real exit
@@ -11,13 +12,20 @@
 // session's creation time), so this is idempotent and keeps the export in sync
 // with the latest conversation state.
 //
+// This file default-exports a definition with an `id` and a `setup(ctx)`, as
+// required by the OpenCode 2 plugin API. The former named export
+// (`OpenCodeExportPlugin`) was the OpenCode 1 plugin API; OpenCode 2 rejects
+// it with:
+//   "Plugin must export a default definition with an id and an effect or
+//    setup function." (SchemaError: Missing key at ["default"])
+//
 // Configuration is read from the same JSON the export script uses:
 //   ~/.config/opencode/conversation-export-config.json
 //
 // Recognized keys (all optional):
-//   "auto_export": true|false         (default: true)  — enable/disable auto-export
+//   "auto_export": true|false             (default: true)  — enable/disable auto-export
 //   "auto_export_format": "md|html|both"  (default: "html") — output format
-//   "auto_export_debounce_ms": 600000 (default: 600000 = 10 min) — quiet period before export
+//   "auto_export_debounce_ms": 600000     (default: 600000 = 10 min) — quiet period before export
 //
 // Environment overrides (take precedence over config):
 //   OPENCODE_EXPORT_SCRIPT       — path to export_opencode_session.py
@@ -31,118 +39,140 @@ const DEFAULT_CONFIG = `${process.env.HOME}/.config/opencode/conversation-export
 const DEFAULT_DEBOUNCE_MS = 600000
 const DEFAULT_FORMAT = "html"
 
-export const OpenCodeExportPlugin = async ({ client, directory }) => {
-  const SCRIPT = process.env.OPENCODE_EXPORT_SCRIPT || DEFAULT_SCRIPT
-  const CONFIG = process.env.OPENCODE_EXPORT_CONFIG || DEFAULT_CONFIG
+export default {
+  id: "opencode-export",
+  async setup(ctx) {
+    // Why: OpenCode may probe setup() with an incomplete context and the
+    // context shape can drift between releases. Never throw from setup — a
+    // throw surfaces as a "plugin failed" error, which is worse than
+    // silently skipping auto-export.
+    if (!ctx || typeof ctx.event?.subscribe !== "function") return
 
-  const debounceMs = () => {
-    const env = parseInt(process.env.OPENCODE_EXPORT_DEBOUNCE_MS || "", 10)
-    if (Number.isFinite(env) && env >= 0) return env
-    // Config is read async elsewhere; env wins for the sync debounce path.
-    // The async fire() will re-read config for the format decision.
-    return DEFAULT_DEBOUNCE_MS
-  }
+    const SCRIPT = process.env.OPENCODE_EXPORT_SCRIPT || DEFAULT_SCRIPT
+    const CONFIG = process.env.OPENCODE_EXPORT_CONFIG || DEFAULT_CONFIG
+    const directory = ctx.location?.directory || process.cwd()
 
-  const readConfig = async () => {
-    try {
-      const file = Bun.file(CONFIG)
-      if (!(await file.exists())) return {}
-      const text = await file.text()
-      return JSON.parse(text) || {}
-    } catch {
-      return {}
-    }
-  }
+    const timers = new Map() // sessionID -> Timeout
+    const controller = new AbortController()
 
-  const scriptExists = async () => {
-    try {
-      return await Bun.file(SCRIPT).exists()
-    } catch {
-      return false
-    }
-  }
-
-  const timers = new Map() // sessionID -> Timeout
-
-  const fire = async (sessionID) => {
-    if (process.env.OPENCODE_EXPORT_DISABLED === "1") return
-    const cfg = await readConfig()
-    if (cfg.auto_export === false) return
-    if (!(await scriptExists())) {
-      await client.app.log({
-        body: {
-          service: "opencode-export",
-          level: "debug",
-          message: `Export script not found at ${SCRIPT}; skipping auto-export`,
-        },
-      })
-      return
-    }
-    const format =
-      process.env.OPENCODE_EXPORT_FORMAT ||
-      cfg.auto_export_format ||
-      cfg.export_format ||
-      DEFAULT_FORMAT
-    const args = ["python3", SCRIPT, "--session", sessionID, "--format", format]
-
-    try {
-      const proc = Bun.spawn(args, {
-        cwd: directory,
-        stdout: "ignore",
-        stderr: "pipe",
-        stdin: "ignore",
-      })
-      // Capture stderr for diagnostics but don't block the event loop for long.
-      const exitCode = await proc.exited
-      if (exitCode === 0) {
-        await client.app.log({
-          body: {
-            service: "opencode-export",
-            level: "info",
-            message: `Auto-exported session ${sessionID} (${format})`,
-          },
+    const log = async (level, message) => {
+      try {
+        await ctx.app?.log?.({
+          body: { service: "opencode-export", level, message },
         })
-      } else {
-        let stderr = ""
-        try {
-          stderr = await new Response(proc.stderr).text()
-        } catch {}
-        await client.app.log({
-          body: {
-            service: "opencode-export",
-            level: "warn",
-            message: `Export script exited ${exitCode} for session ${sessionID}${stderr ? ": " + stderr.slice(0, 500) : ""}`,
-          },
-        })
+      } catch {
+        // The app log domain may be unavailable on this host; console output
+        // still reaches the server log.
+        console.log(`[opencode-export] ${level}: ${message}`)
       }
-    } catch (e) {
-      await client.app.log({
-        body: {
-          service: "opencode-export",
-          level: "warn",
-          message: `Export failed for session ${sessionID}: ${e?.message || String(e)}`,
-        },
-      })
     }
-  }
 
-  return {
-    event: async ({ event }) => {
-      if (event.type !== "session.idle") return
-      const sessionID = event.properties?.sessionID
-      if (!sessionID) return
+    const readConfig = async () => {
+      try {
+        const file = Bun.file(CONFIG)
+        if (!(await file.exists())) return {}
+        const text = await file.text()
+        return JSON.parse(text) || {}
+      } catch {
+        return {}
+      }
+    }
 
-      // Quick env short-circuit without async work
+    const scriptExists = async () => {
+      try {
+        return await Bun.file(SCRIPT).exists()
+      } catch {
+        return false
+      }
+    }
+
+    const debounceMs = () => {
+      const env = parseInt(process.env.OPENCODE_EXPORT_DEBOUNCE_MS || "", 10)
+      if (Number.isFinite(env) && env >= 0) return env
+      // Config is read async elsewhere; env wins for the sync debounce path.
+      // The async fire() will re-read config for the format decision.
+      return DEFAULT_DEBOUNCE_MS
+    }
+
+    const fire = async (sessionID) => {
       if (process.env.OPENCODE_EXPORT_DISABLED === "1") return
+      const cfg = await readConfig()
+      if (cfg.auto_export === false) return
+      if (!(await scriptExists())) {
+        await log("debug", `Export script not found at ${SCRIPT}; skipping auto-export`)
+        return
+      }
+      const format =
+        process.env.OPENCODE_EXPORT_FORMAT ||
+        cfg.auto_export_format ||
+        cfg.export_format ||
+        DEFAULT_FORMAT
+      const args = ["python3", SCRIPT, "--session", sessionID, "--format", format]
 
-      if (timers.has(sessionID)) clearTimeout(timers.get(sessionID))
-      const delay = debounceMs()
-      const t = setTimeout(() => {
-        timers.delete(sessionID)
-        // Fire and log; don't let a rejection crash the plugin host.
-        fire(sessionID).catch(() => {})
-      }, delay)
-      timers.set(sessionID, t)
-    },
-  }
+      try {
+        const proc = Bun.spawn(args, {
+          cwd: directory,
+          stdout: "ignore",
+          stderr: "pipe",
+          stdin: "ignore",
+        })
+        // Capture stderr for diagnostics but don't block the event loop for long.
+        const exitCode = await proc.exited
+        if (exitCode === 0) {
+          await log("info", `Auto-exported session ${sessionID} (${format})`)
+        } else {
+          let stderr = ""
+          try {
+            stderr = await new Response(proc.stderr).text()
+          } catch {}
+          await log(
+            "warn",
+            `Export script exited ${exitCode} for session ${sessionID}${stderr ? ": " + stderr.slice(0, 500) : ""}`,
+          )
+        }
+      } catch (e) {
+        await log("warn", `Export failed for session ${sessionID}: ${e?.message || String(e)}`)
+      }
+    }
+
+    const consume = async () => {
+      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+        if (controller.signal.aborted) break
+        if (event.type !== "session.idle") continue
+        // OpenCode 2 event payloads live on `data`; the OpenCode 1 shape used
+        // `properties`. Accept both so the plugin survives host updates.
+        const sessionID = event.data?.sessionID ?? event.properties?.sessionID
+        if (!sessionID) continue
+
+        // Quick env short-circuit without async work
+        if (process.env.OPENCODE_EXPORT_DISABLED === "1") continue
+
+        if (timers.has(sessionID)) clearTimeout(timers.get(sessionID))
+        const t = setTimeout(() => {
+          timers.delete(sessionID)
+          // Fire and log; don't let a rejection crash the plugin host.
+          fire(sessionID).catch(() => {})
+        }, debounceMs())
+        timers.set(sessionID, t)
+      }
+    }
+    const consuming = consume().catch((e) => {
+      if (!controller.signal.aborted) {
+        console.warn(`[opencode-export] event subscription failed: ${e?.message || e}`)
+      }
+    })
+
+    // Cleanup runs when the plugin unloads (config edits, hot reload, exit).
+    return async () => {
+      try {
+        controller.abort()
+      } finally {
+        for (const t of timers.values()) clearTimeout(t)
+        timers.clear()
+        try {
+          await consuming
+        } catch {}
+      }
+    }
+  },
 }

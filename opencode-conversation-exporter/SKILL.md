@@ -61,7 +61,7 @@ Install also drops a plugin at `~/.config/opencode/plugins/opencode-export.js` t
 - Auto-export is **on** by default. It is **debounced**: the export fires ~10 min after your last turn in a session (configurable via `auto_export_debounce_ms`). While you keep chatting, nothing exports; when you pause, it exports once. Re-running on the same session overwrites the same file, so it stays in sync with the latest conversation state.
 - Disable by setting `"auto_export": false` in the config, or `OPENCODE_EXPORT_DISABLED=1` in the environment.
 - Override the format with `auto_export_format` (`md` / `html` / `both`) or `OPENCODE_EXPORT_FORMAT`.
-- The plugin uses `client.app.log` for diagnostics (no TUI noise).
+- The plugin logs with service `opencode-export` for diagnostics (no TUI noise). It targets the OpenCode 2 plugin API (default export with `id` + `setup(ctx)`); OpenCode 1 is no longer supported.
 
 Note: OpenCode has no "session exit" event, so auto-export is triggered by the session going idle rather than by closing OpenCode. This is the closest stable hook available.
 

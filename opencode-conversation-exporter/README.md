@@ -52,7 +52,9 @@ Environment overrides (take precedence over config):
 | `OPENCODE_EXPORT_CONFIG` | Override path to the config file |
 | `OPENCODE_EXPORT_DEBOUNCE_MS` | Override debounce in ms |
 
-The plugin logs to `client.app.log` (service `opencode-export`), so it doesn't clutter the TUI. If you don't want auto-export, set `"auto_export": false` in the config or remove `~/.config/opencode/plugins/opencode-export.js`.
+The plugin logs with service `opencode-export` (via the plugin log API, falling back to the server log), so it doesn't clutter the TUI. If you don't want auto-export, set `"auto_export": false` in the config or remove `~/.config/opencode/plugins/opencode-export.js`.
+
+> The plugin targets the OpenCode 2 plugin API (default export with an `id` and `setup(ctx)`). OpenCode 1 is no longer supported by this file.
 
 ## Usage
 
