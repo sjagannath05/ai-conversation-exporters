@@ -2,6 +2,9 @@
 """
 Codex Conversation Exporter
 Export Codex CLI conversations to HTML and Markdown with collapsible tool details.
+
+Subagent sessions are written to <main page name>_subagents/ and linked from
+the main page.
 """
 
 import argparse
@@ -183,8 +186,12 @@ AUTO_THEME_DARK = THEMES["dark"]
 AUTO_THEME_LIGHT = THEMES["light"]
 
 
+def codex_home():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
 def load_config():
-    config_path = Path.home() / ".codex" / "conversation-export-config.json"
+    config_path = codex_home() / "conversation-export-config.json"
     config = DEFAULT_CONFIG.copy()
     if config_path.exists():
         try:
@@ -841,6 +848,16 @@ def render_stats_section(stats, config):
 """
 
 
+def content_text(content):
+    """Flatten a message or tool output, which Codex stores as text or a list."""
+    if isinstance(content, list):
+        return "".join(
+            item.get("text") or f"[{item.get('type', 'content')}]"
+            for item in content if isinstance(item, dict)
+        )
+    return content if isinstance(content, str) else json.dumps(content or "")
+
+
 def parse_session(jsonl_path, config):
     meta = {}
     events = []
@@ -865,7 +882,8 @@ def parse_session(jsonl_path, config):
             payload = obj.get("payload", {})
 
             if entry_type == "session_meta":
-                meta = payload
+                # A forked subagent's file goes on to repeat its parent's meta.
+                meta = meta or payload
                 continue
 
             if entry_type == "event_msg":
@@ -900,10 +918,20 @@ def parse_session(jsonl_path, config):
                             conversation[last_assistant_index]["tools"].extend(pending_tools)
                             pending_tools = []
 
-            elif payload_type == "function_call":
+            elif payload_type == "agent_message":
+                text = content_text(payload.get("content")).strip()
+                author = payload.get("author") or "agent"
+                heading = f"{author} → {payload.get('recipient') or 'agent'}"
+                events.append({"kind": "message", "role": heading, "text": text, "ts": ts})
+                conversation.append({
+                    "type": "assistant", "timestamp": ts,
+                    "content": f"**{heading}**\n\n{text}", "tools": [],
+                })
+
+            elif payload_type in ("function_call", "custom_tool_call"):
                 call_id = payload.get("call_id")
                 name = payload.get("name", "tool")
-                args = payload.get("arguments", "")
+                args = content_text(payload.get("arguments") or payload.get("input") or "")
                 events.append({"kind": "tool_call", "name": name, "args": args, "ts": ts, "call_id": call_id})
 
                 tool_obj = {
@@ -919,9 +947,9 @@ def parse_session(jsonl_path, config):
                 else:
                     pending_tools.append(tool_obj)
 
-            elif payload_type == "function_call_output":
+            elif payload_type in ("function_call_output", "custom_tool_call_output"):
                 call_id = payload.get("call_id")
-                output = payload.get("output", "")
+                output = content_text(payload.get("output") or "")
                 if output and len(output) > config.get("max_tool_result_length", 1000):
                     output = output[: config.get("max_tool_result_length", 1000)] + "..."
                 events.append({"kind": "tool_output", "call_id": call_id, "output": output, "ts": ts})
@@ -986,7 +1014,30 @@ def compute_stats(events, token_totals):
     }
 
 
-def convert_to_html(jsonl_path, project_dir, session_id, config):
+def render_subagents_html(subagents):
+    if not subagents:
+        return ""
+    items = "".join(
+        f'<li><a href="{escape_html(s["link"])}.html">{escape_html(s["title"])}</a></li>\n'
+        for s in subagents
+    )
+    return (
+        '<div class="message subagent-section">\n'
+        f'<h2>🤝 Subagent transcripts ({len(subagents)})</h2>\n<ul>\n{items}</ul>\n</div>\n'
+    )
+
+
+def render_subagents_markdown(subagents):
+    if not subagents:
+        return []
+    lines = [f"## Subagent transcripts ({len(subagents)})", ""]
+    for s in subagents:
+        title = re.sub(r"([\[\]\\])", r"\\\1", s["title"])
+        lines.append(f"- [{title}]({s['link']}.md)")
+    return lines + ["", "---", ""]
+
+
+def convert_to_html(jsonl_path, project_dir, session_id, config, subagents=()):
     meta, events, conversation, token_totals = parse_session(jsonl_path, config)
     stats = compute_stats(events, token_totals)
 
@@ -1002,6 +1053,7 @@ def convert_to_html(jsonl_path, project_dir, session_id, config):
         if not msg["content"].strip() and not msg["tools"]:
             continue
         content_html += render_message(msg, config)
+    content_html += render_subagents_html(subagents)
 
     date_format = config.get("date_format", "%Y-%m-%d %H:%M:%S")
     formatted_timestamp = datetime.now(timezone.utc).strftime(date_format)
@@ -1030,7 +1082,7 @@ def convert_to_html(jsonl_path, project_dir, session_id, config):
     return result
 
 
-def render_markdown(meta, events, jsonl_path):
+def render_markdown(meta, events, jsonl_path, subagents=()):
     session_id = meta.get("id")
     cwd = meta.get("cwd")
     started_at = meta.get("timestamp")
@@ -1046,6 +1098,8 @@ def render_markdown(meta, events, jsonl_path):
     lines.append("")
     lines.append("---")
     lines.append("")
+
+    lines.extend(render_subagents_markdown(subagents))
 
     for ev in events:
         if ev["kind"] == "message":
@@ -1076,12 +1130,98 @@ def render_markdown(meta, events, jsonl_path):
     return "\n".join(lines).strip() + "\n"
 
 
+def read_meta(path):
+    """Return the session_meta on a file's first line, or {} if there is none."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            first = json.loads(f.readline())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(first, dict) or first.get("type") != "session_meta":
+        return {}
+    payload = first.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def subagent_source(meta):
+    source = meta.get("source")
+    return source.get("subagent") if isinstance(source, dict) else None
+
+
+def spawn_info(meta):
+    """Return the spawn details of a subagent session, or {} for any other."""
+    source = subagent_source(meta)
+    spawn = source.get("thread_spawn") if isinstance(source, dict) else None
+    return spawn if isinstance(spawn, dict) else {}
+
+
+def list_session_files(root):
+    """Return all session files, most recently changed first."""
+    files = glob.glob(os.path.join(root, "**", "rollout-*.jsonl"), recursive=True)
+    return sorted(files, key=os.path.getmtime, reverse=True)
+
+
 def find_latest_session(root):
-    pattern = os.path.join(root, "**", "rollout-*.jsonl")
-    candidates = glob.glob(pattern, recursive=True)
-    if not candidates:
-        return None
-    return max(candidates, key=os.path.getmtime)
+    """Return the newest session, ignoring Codex's own reviews (guardian)."""
+    for path in list_session_files(root):
+        meta = read_meta(path)
+        if not subagent_source(meta) or spawn_info(meta):
+            return path
+    return None
+
+
+def find_main_session(path, root):
+    """Follow a subagent up to the session the user started."""
+    by_id = {read_meta(p).get("id"): p for p in list_session_files(root)}
+    seen = set()
+    while True:
+        parent = spawn_info(read_meta(path)).get("parent_thread_id")
+        if not parent or parent not in by_id or parent in seen:
+            return path
+        seen.add(parent)
+        path = by_id[parent]
+
+
+def find_subagents(session_id, root):
+    """Return (path, meta) for every subagent under a session, oldest first."""
+    spawned = [(p, m) for p, m in ((p, read_meta(p)) for p in list_session_files(root)) if spawn_info(m)]
+    spawned.sort(key=lambda pm: (pm[1].get("timestamp") or "", pm[1].get("id") or ""))
+    found, seen, queue = [], {session_id}, [session_id]
+    while queue:
+        parent = queue.pop(0)
+        for path, meta in spawned:
+            sid = meta.get("id")
+            if sid and sid not in seen and spawn_info(meta).get("parent_thread_id") == parent:
+                seen.add(sid)
+                found.append((path, meta))
+                queue.append(sid)
+    return found
+
+
+def subagent_title(meta):
+    spawn = spawn_info(meta)
+    name = (spawn.get("agent_path") or "").rsplit("/", 1)[-1]
+    nickname = spawn.get("agent_nickname")
+    if name and nickname:
+        return f"{name} ({nickname})"
+    return name or nickname or meta["id"]
+
+
+def write_export(base_path, session_path, config, output_format, subagents=()):
+    """Write <base_path>.md and/or <base_path>.html. Returns the paths written."""
+    meta, events, _, _ = parse_session(session_path, config)
+    base_path.parent.mkdir(parents=True, exist_ok=True)
+    written = []
+    if output_format in ("md", "both"):
+        path = base_path.with_suffix(".md")
+        path.write_text(render_markdown(meta, events, session_path, subagents), encoding="utf-8")
+        written.append(str(path))
+    if output_format in ("html", "both"):
+        cwd = meta.get("cwd") or os.getcwd()
+        path = base_path.with_suffix(".html")
+        path.write_text(convert_to_html(session_path, cwd, meta.get("id"), config, subagents), encoding="utf-8")
+        written.append(str(path))
+    return written
 
 
 def find_session_by_id(root, session_id):
@@ -1122,7 +1262,7 @@ def main():
 
     config = load_config()
 
-    sessions_root = os.path.expanduser("~/.codex/sessions")
+    sessions_root = str(codex_home() / "sessions")
     if args.session:
         if os.path.isfile(args.session):
             session_path = args.session
@@ -1135,27 +1275,22 @@ def main():
         print("No session file found.")
         return 1
 
-    meta, events, conversation, token_totals = parse_session(session_path, config)
+    session_path = find_main_session(session_path, sessions_root)
+    meta = parse_session(session_path, config)[0]
     session_id = meta.get("id")
     cwd = meta.get("cwd") or os.getcwd()
 
     output_dir = Path(args.output) if args.output else get_output_directory(cwd, config)
     output_format = args.format or os.getenv("CODEX_EXPORT_FORMAT") or "both"
+    main_path = build_output_path(output_dir, session_id, meta.get("timestamp"), "md").with_suffix("")
+    sub_dir = f"{main_path.name}_subagents"
 
-    written = []
+    children = find_subagents(session_id, sessions_root) if session_id else []
+    subagents = [{"link": f"{sub_dir}/{m['id']}", "title": subagent_title(m)} for _, m in children]
 
-    if output_format in ("md", "both"):
-        md_path = build_output_path(output_dir, session_id, meta.get("timestamp"), "md")
-        with open(md_path, "w", encoding="utf-8") as f:
-            f.write(render_markdown(meta, events, session_path))
-        written.append(str(md_path))
-
-    if output_format in ("html", "both"):
-        html_content = convert_to_html(session_path, cwd, session_id, config)
-        html_path = build_output_path(output_dir, session_id, meta.get("timestamp"), "html")
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
-        written.append(str(html_path))
+    written = write_export(main_path, session_path, config, output_format, subagents)
+    for child_path, child_meta in children:
+        written += write_export(output_dir / sub_dir / child_meta["id"], child_path, config, output_format)
 
     for path in written:
         print(path)

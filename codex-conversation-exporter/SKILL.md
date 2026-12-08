@@ -25,3 +25,4 @@ Use this skill when the user wants to export the current or latest Codex session
 ## Notes
 - Default output dir: `<cwd>/artifacts/conversations/codex/`
 - Output file name: `YYYYMMDDTHHMMSSZ_<session_id>.<md|html>`
+- Subagents: exported to `<main page name>_subagents/` and linked from the main page; exporting a subagent exports its main session

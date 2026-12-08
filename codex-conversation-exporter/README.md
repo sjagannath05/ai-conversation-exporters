@@ -13,6 +13,8 @@ cd codex-conversation-exporter
 - Creates `~/.codex/conversation-export-config.json` if it does not exist
 - Backs up any existing skill/config to `~/.codex/backups/`
 
+Subagent sessions are exported to `<main page name>_subagents/` and linked from the main page. Codex's own "guardian" reviews are left out.
+
 Restart Codex after install so the new skill appears in `/skills`.
 
 ## Usage
