@@ -1,10 +1,10 @@
 // opencode-export plugin (OpenCode 2 plugin API)
 //
 // Auto-exports OpenCode sessions to HTML/Markdown. Subscribes to the server
-// event stream for `session.idle` and runs the export script after a debounce
+// event stream for end-of-turn events and runs the export script after a debounce
 // delay.
 //
-// Why debounce: OpenCode fires `session.idle` after every assistant turn, not
+// Why debounce: OpenCode fires these events after every assistant turn, not
 // on session exit. To approximate "export on session end" without a real exit
 // event, we wait for a quiet period (default 10 min). While you're actively
 // chatting, nothing exports; when you pause, the export runs once. Re-running
@@ -38,6 +38,15 @@ const DEFAULT_SCRIPT = `${process.env.HOME}/.config/opencode/skills/opencode-exp
 const DEFAULT_CONFIG = `${process.env.HOME}/.config/opencode/conversation-export-config.json`
 const DEFAULT_DEBOUNCE_MS = 600000
 const DEFAULT_FORMAT = "html"
+
+// OpenCode 2 ends a turn with one of the session.execution events. It still
+// defines session.idle, the OpenCode 1 event, so that is accepted too.
+const TURN_ENDED = new Set([
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.idle",
+])
 
 export default {
   id: "opencode-export",
@@ -138,7 +147,7 @@ export default {
     const consume = async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         if (controller.signal.aborted) break
-        if (event.type !== "session.idle") continue
+        if (!TURN_ENDED.has(event.type)) continue
         // OpenCode 2 event payloads live on `data`; the OpenCode 1 shape used
         // `properties`. Accept both so the plugin survives host updates.
         const sessionID = event.data?.sessionID ?? event.properties?.sessionID

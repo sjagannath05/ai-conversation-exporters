@@ -17,7 +17,7 @@ Exports [OpenCode](https://opencode.ai) sessions to self-contained HTML and Mark
 - **Native session titles** - OpenCode sessions already have meaningful titles; they're used as the page title
 - **Sessions index** - Generate a `sessions_index.md` summary of exported sessions
 - **Multiple export modes** - Latest, by id, all, since a date, by project
-- **Auto-export plugin** - Listens for OpenCode's `session.idle` event and exports automatically (debounced)
+- **Auto-export plugin** - Listens for OpenCode's end-of-turn events and exports automatically (debounced)
 
 ## Installation
 
@@ -35,7 +35,7 @@ Restart OpenCode after install so the skill and plugin are loaded.
 
 ## Auto-export
 
-The plugin listens for OpenCode's `session.idle` event and runs the export script automatically. Because OpenCode has no "session exit" event, auto-export is **debounced**: it fires ~10 min after your last turn in a session. While you're actively chatting, nothing exports; when you pause, the export runs once. Re-running on the same session overwrites the same file (the filename is keyed to the session's creation time), so the export stays in sync with the latest conversation state.
+The plugin listens for OpenCode's end-of-turn events and runs the export script automatically. Because OpenCode has no "session exit" event, auto-export is **debounced**: it fires ~10 min after your last turn in a session. While you're actively chatting, nothing exports; when you pause, the export runs once. Re-running on the same session overwrites the same file (the filename is keyed to the session's creation time), so the export stays in sync with the latest conversation state.
 
 | Config key | Default | Description |
 |------------|---------|-------------|

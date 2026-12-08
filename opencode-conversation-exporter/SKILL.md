@@ -56,7 +56,7 @@ After exporting, print the output path(s) returned by the script so the user can
 
 ## Auto-export (plugin)
 
-Install also drops a plugin at `~/.config/opencode/plugins/opencode-export.js` that listens for OpenCode's `session.idle` event and runs this script automatically.
+Install also drops a plugin at `~/.config/opencode/plugins/opencode-export.js` that listens for OpenCode's end-of-turn events and runs this script automatically.
 
 - Auto-export is **on** by default. It is **debounced**: the export fires ~10 min after your last turn in a session (configurable via `auto_export_debounce_ms`). While you keep chatting, nothing exports; when you pause, it exports once. Re-running on the same session overwrites the same file, so it stays in sync with the latest conversation state.
 - Disable by setting `"auto_export": false` in the config, or `OPENCODE_EXPORT_DISABLED=1` in the environment.

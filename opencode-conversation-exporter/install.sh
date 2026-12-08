@@ -31,7 +31,7 @@ cp "$SCRIPT_DIR/SKILL.md" "$TARGET_DIR/SKILL.md"
 cp "$SCRIPT_DIR/scripts/export_opencode_session.py" "$TARGET_DIR/scripts/export_opencode_session.py"
 chmod +x "$TARGET_DIR/scripts/export_opencode_session.py"
 
-# Install the auto-export plugin (listens for session.idle, debounces, runs the script)
+# Install the auto-export plugin (listens for end-of-turn events, debounces, runs the script)
 if [ -f "$SCRIPT_DIR/plugins/opencode-export.js" ]; then
   cp "$SCRIPT_DIR/plugins/opencode-export.js" "$PLUGINS_DIR/opencode-export.js"
   echo "Installed auto-export plugin to $PLUGINS_DIR/opencode-export.js"
