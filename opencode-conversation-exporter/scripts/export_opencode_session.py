@@ -5,8 +5,20 @@ Export OpenCode sessions (from the SQLite database) to HTML and Markdown
 with collapsible tool details, reasoning blocks, patch summaries, and
 session statistics.
 
+Subagent sessions are written to <main page name>_subagents/ and linked from
+the main page.
+
 OpenCode stores conversations in a SQLite database at
-~/.local/share/opencode/opencode.db with three key tables:
+~/.local/share/opencode/opencode.db.
+
+OpenCode 2 tables:
+  - session_v2:      same metadata columns as session
+  - session_message: one row per message, ordered by seq (type column: user |
+                     assistant | synthetic | compaction | system | idle)
+  - session_part:    assistant text | reasoning | tool. Messages migrated from
+                     OpenCode 1 hold these inline in data.content instead.
+
+OpenCode 1 tables:
   - session: top-level conversation metadata (id, title, directory,
     tokens_*, cost, model, time_created, time_updated, ...)
   - message: per-turn row (data JSON holds role, agent, model, path.cwd, ...)
@@ -280,51 +292,105 @@ def open_db(db_path):
     return conn
 
 
-def list_sessions(conn, since=None, project_filter=None):
-    """Return session rows ordered by time_updated DESC. Each row is a dict."""
-    where = []
-    params = []
-    if since is not None:
-        where.append("time_updated >= ?")
-        params.append(int(since * 1000))
-    if project_filter:
-        where.append("directory LIKE ?")
-        params.append(f"%{project_filter}%")
-    sql = """
-        SELECT id, project_id, parent_id, slug, directory, title, version,
+class UnsupportedDatabase(Exception):
+    """The database does not have the tables this exporter understands."""
+
+
+# Newest format first: its session row wins when a session is in both.
+TABLE_SETS = {
+    "session_v2": ("session_message", "session_part"),
+    "session": ("message", "part"),
+}
+
+SESSION_COLUMNS = """id, project_id, parent_id, slug, directory, title, version,
                share_url, cost, model, agent, metadata,
                tokens_input, tokens_output, tokens_reasoning,
                tokens_cache_read, tokens_cache_write,
-               time_created, time_updated, time_archived
-        FROM session
-    """
-    if where:
-        sql += "WHERE " + " AND ".join(where) + " "
-    sql += "ORDER BY time_updated DESC"
-    rows = conn.execute(sql, params).fetchall()
-    return [dict(r) for r in rows]
+               time_created, time_updated, time_archived"""
+
+
+def session_tables(conn):
+    """Return the session tables this database has, newest format first."""
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    found = [t for t, needed in TABLE_SETS.items() if t in names and names.issuperset(needed)]
+    if not found:
+        raise UnsupportedDatabase("no known session tables found")
+    return found
+
+
+def list_sessions(conn, since=None, project_filter=None):
+    """Return session rows ordered by time_updated DESC. Each row is a dict."""
+    merged = {}
+    for table in session_tables(conn):
+        for row in conn.execute(f"SELECT {SESSION_COLUMNS} FROM {table}"):
+            merged.setdefault(row["id"], dict(row))
+    rows = list(merged.values())
+    if since is not None:
+        rows = [r for r in rows if (r["time_updated"] or 0) >= since * 1000]
+    if project_filter:
+        needle = project_filter.lower()
+        rows = [r for r in rows if needle in (r["directory"] or "").lower()]
+    return sorted(rows, key=lambda r: r["time_updated"] or 0, reverse=True)
 
 
 def find_session_row(conn, session_id):
     """Find a session by exact id or a substring match. Returns dict or None."""
-    row = conn.execute(
-        """SELECT id, project_id, parent_id, slug, directory, title, version,
-                  share_url, cost, model, agent, metadata,
-                  tokens_input, tokens_output, tokens_reasoning,
-                  tokens_cache_read, tokens_cache_write,
-                  time_created, time_updated, time_archived
-           FROM session WHERE id = ?""",
-        (session_id,),
-    ).fetchone()
-    if row is not None:
-        return dict(row)
-    rows = conn.execute(
-        "SELECT id FROM session WHERE id LIKE ? ORDER BY time_updated DESC",
-        (f"%{session_id}%",),
-    ).fetchall()
-    if not rows:
-        return None
-    return find_session_row(conn, rows[0]["id"])
+    rows = list_sessions(conn)
+    for row in rows:
+        if row["id"] == session_id:
+            return row
+    needle = session_id.lower()
+    return next((r for r in rows if needle in r["id"].lower()), None)
+
+
+def root_sessions(conn, rows):
+    """Replace each subagent row by its main session, without duplicates."""
+    by_id = {r["id"]: r for r in list_sessions(conn)}
+    roots = {}
+    for row in rows:
+        seen = {row["id"]}
+        while row["parent_id"] in by_id and row["parent_id"] not in seen:
+            row = by_id[row["parent_id"]]
+            seen.add(row["id"])
+        roots.setdefault(row["id"], row)
+    return list(roots.values())
+
+
+def find_subagents(conn, session_id):
+    """Return all sessions started under session_id, nested ones included."""
+    rows = sorted(list_sessions(conn), key=lambda r: (r["time_created"] or 0, r["id"]))
+    found = []
+    seen = {session_id}
+    queue = [session_id]
+    while queue:
+        parent = queue.pop(0)
+        for row in rows:
+            if row["parent_id"] == parent and row["id"] not in seen:
+                seen.add(row["id"])
+                found.append(row)
+                queue.append(row["id"])
+    return found
+
+
+def uses_v2_messages(conn, session_id):
+    """True if the OpenCode 2 tables hold the most recent copy of a session.
+
+    Sessions migrated from OpenCode 1 exist in both places. Until they are
+    continued, the original is preferred: it also has the patch lists.
+    """
+    tables = session_tables(conn)
+    if "session_v2" not in tables:
+        return False
+    if "session" not in tables:
+        return True
+    new = conn.execute(
+        """SELECT max(time_created) FROM session_message
+           WHERE session_id = ? AND type IN ('user', 'assistant')""", (session_id,)
+    ).fetchone()[0]
+    old = conn.execute(
+        "SELECT max(time_created) FROM message WHERE session_id = ?", (session_id,)
+    ).fetchone()[0]
+    return old is None or (new is not None and new > old)
 
 
 def fetch_messages(conn, session_id):
@@ -507,6 +573,101 @@ def parse_message(conn, message_row, config):
     }
 
 
+def describe_error(error):
+    if isinstance(error, dict):
+        return ": ".join(str(error[k]) for k in ("type", "message") if error.get(k))
+    return str(error or "")
+
+
+def parse_v2_tool(part, config):
+    state = part.get("state") or {}
+    output = "\n".join(
+        c.get("text") or f"[{c.get('type', 'content')}]"
+        for c in state.get("content") or [] if isinstance(c, dict)
+    )
+    if state.get("error"):
+        output = "\n".join(x for x in (output, describe_error(state["error"])) if x)
+    name = part.get("name") or "tool"
+    return {
+        "label": name,
+        "title": "",
+        "status": state.get("status", "completed"),
+        "input": format_tool_input(name, state.get("input"), config),
+        "output": format_tool_output(output, config),
+    }
+
+
+def parse_v2_message(conn, row, config):
+    """Convert one OpenCode 2 message to the same dict as parse_message.
+
+    Returns None for internal rows (system notices, idle markers).
+    """
+    kind = row["type"]
+    if kind not in ("user", "assistant", "synthetic", "compaction"):
+        return None
+    data = safe_json(row["data"], {}) or {}
+    texts, reasoning, tools = [], [], []
+
+    if kind == "user":
+        texts.append(data.get("text") or "")
+    elif kind == "assistant":
+        parts = [
+            safe_json(p["data"], {}) or {} for p in conn.execute(
+                "SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal", (row["id"],))
+        ] or data.get("content") or []
+        for part in parts:
+            if part.get("type") == "text":
+                texts.append(part.get("text") or "")
+            elif part.get("type") == "reasoning":
+                reasoning.append(part.get("text") or "")
+            elif part.get("type") == "tool":
+                tools.append(parse_v2_tool(part, config))
+        if data.get("error"):
+            texts.append(f"⚠️ {describe_error(data['error'])}")
+    else:
+        # Text OpenCode inserted itself: shown collapsed, not counted as a tool.
+        is_compaction = kind == "compaction"
+        tools.append({
+            "label": "context summary" if is_compaction else "background result",
+            "title": data.get("description") or "",
+            "status": data.get("status") or "completed",
+            "input": "",
+            "output": format_tool_output(data.get("summary" if is_compaction else "text"), config),
+        })
+
+    reasoning_text = "\n".join(reasoning).strip()
+    max_reasoning = config.get("max_reasoning_length", 4000)
+    if len(reasoning_text) > max_reasoning:
+        reasoning_text = reasoning_text[:max_reasoning] + "..."
+
+    model = data.get("model")
+    return {
+        "id": row["id"],
+        "type": "user" if kind == "user" else "assistant",
+        "role": kind,
+        "timestamp_ms": row["time_created"],
+        "timestamp": ms_to_iso(row["time_created"]) or "",
+        "content": "\n".join(t for t in texts if t).strip(),
+        "reasoning": reasoning_text,
+        "tools": tools,
+        "patches": [],
+        "model": model.get("id", "") if isinstance(model, dict) else "",
+        "agent": data.get("agent") or "",
+    }
+
+
+def load_conversation(conn, session_id, config):
+    if uses_v2_messages(conn, session_id):
+        rows = conn.execute(
+            """SELECT id, type, time_created, data FROM session_message
+               WHERE session_id = ? ORDER BY seq""", (session_id,)).fetchall()
+        messages = [parse_v2_message(conn, r, config) for r in rows]
+    else:
+        messages = [parse_message(conn, r, config) for r in fetch_messages(conn, session_id)]
+    return [m for m in messages
+            if m and (m["content"].strip() or m["tools"] or m["patches"] or m["reasoning"])]
+
+
 def parse_session(conn, session_row, config):
     """Return (meta, conversation, stats) for a session row."""
     session_id = session_row["id"]
@@ -517,14 +678,14 @@ def parse_session(conn, session_row, config):
     model_id = model_json.get("id") or ""
     provider_id = model_json.get("providerID") or ""
 
-    message_rows = fetch_messages(conn, session_id)
-    conversation = [parse_message(conn, m, config) for m in message_rows]
-    conversation = [m for m in conversation if m["content"].strip() or m["tools"] or m["patches"] or m["reasoning"]]
+    conversation = load_conversation(conn, session_id, config)
 
-    user_messages = sum(1 for m in conversation if m["type"] == "user")
-    assistant_messages = sum(1 for m in conversation if m["type"] == "assistant")
+    # Inserted rows (background results, context summaries) are not turns.
+    turns = [m for m in conversation if m["role"] not in ("synthetic", "compaction")]
+    user_messages = sum(1 for m in turns if m["type"] == "user")
+    assistant_messages = sum(1 for m in turns if m["type"] == "assistant")
     tool_usage = Counter()
-    for m in conversation:
+    for m in turns:
         for t in m["tools"]:
             tool_usage[t["label"]] += 1
 
@@ -1364,7 +1525,30 @@ def render_stats_section(stats, config):
 """
 
 
-def convert_to_html(meta, conversation, stats, config):
+def render_subagents_html(subagents):
+    if not subagents:
+        return ""
+    items = "".join(
+        f'<li><a href="{escape_html(s["path"])}.html">{escape_html(s["title"])}</a></li>\n'
+        for s in subagents
+    )
+    return (
+        '<div class="message subagent-section">\n'
+        f'<h2>🤝 Subagent transcripts ({len(subagents)})</h2>\n<ul>\n{items}</ul>\n</div>\n'
+    )
+
+
+def render_subagents_markdown(subagents):
+    if not subagents:
+        return []
+    lines = [f"## Subagent transcripts ({len(subagents)})", ""]
+    for s in subagents:
+        title = " ".join(re.sub(r"([\[\]\\])", r"\\\1", s["title"]).split())
+        lines.append(f"- [{title}]({s['path']}.md)")
+    return lines + ["", "---", ""]
+
+
+def convert_to_html(meta, conversation, stats, config, subagents=()):
     project_name = meta.get("project_name") or "opencode"
     summary = generate_summary(conversation, project_name) if config.get("generate_summary", True) else ""
     title_format = config.get("title_format", "{project_name} Conversations")
@@ -1381,6 +1565,8 @@ def convert_to_html(meta, conversation, stats, config):
     content_html = ""
     for msg in conversation:
         content_html += render_message(msg, config)
+
+    content_html += render_subagents_html(subagents)
 
     date_format = config.get("date_format", "%Y-%m-%d %H:%M:%S")
     formatted_timestamp = datetime.now(timezone.utc).strftime(date_format)
@@ -1414,7 +1600,7 @@ def convert_to_html(meta, conversation, stats, config):
 # Markdown rendering
 # --------------------------------------------------------------------------
 
-def render_markdown(meta, conversation, stats):
+def render_markdown(meta, conversation, stats, subagents=()):
     lines = ["# OpenCode Conversation Export", ""]
 
     title = meta.get("title") or "OpenCode session"
@@ -1473,6 +1659,8 @@ def render_markdown(meta, conversation, stats):
     lines.append("")
     lines.append("---")
     lines.append("")
+
+    lines.extend(render_subagents_markdown(subagents))
 
     for msg in conversation:
         role = "User" if msg["type"] == "user" else "Assistant"
@@ -1560,24 +1748,18 @@ def build_output_path(output_dir, session_id, started_ms, ext):
     return output_dir / filename
 
 
-def write_session_export(meta, conversation, stats, config, output_dir, output_format):
+def write_session_export(base_path, meta, conversation, stats, config, output_format, subagents=()):
+    """Write <base_path>.md and/or <base_path>.html. Returns the paths written."""
     written = []
-    session_id = meta.get("id", "")
-    started_ms = meta.get("time_created")
-
+    base_path.parent.mkdir(parents=True, exist_ok=True)
     if output_format in ("md", "both"):
-        md_path = build_output_path(output_dir, session_id, started_ms, "md")
-        with open(md_path, "w", encoding="utf-8") as f:
-            f.write(render_markdown(meta, conversation, stats))
-        written.append(str(md_path))
-
+        path = base_path.with_suffix(".md")
+        path.write_text(render_markdown(meta, conversation, stats, subagents), encoding="utf-8")
+        written.append(str(path))
     if output_format in ("html", "both"):
-        html_content = convert_to_html(meta, conversation, stats, config)
-        html_path = build_output_path(output_dir, session_id, started_ms, "html")
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
-        written.append(str(html_path))
-
+        path = base_path.with_suffix(".html")
+        path.write_text(convert_to_html(meta, conversation, stats, config, subagents), encoding="utf-8")
+        written.append(str(path))
     return written
 
 
@@ -1644,15 +1826,25 @@ def parse_since(value):
         sys.exit(2)
 
 
-def export_one(conn, session_row, config, output_override, output_format, write=True):
+def export_one(conn, session_row, config, output_override, output_format):
+    """Export a main session and, beside it, every subagent session under it."""
     meta, conversation, stats = parse_session(conn, session_row, config)
-    if not conversation:
+    children = [parse_session(conn, r, config) for r in find_subagents(conn, session_row["id"])]
+    children = [c for c in children if c[1]]
+    if not conversation and not children:
         return None
+
     output_dir = get_output_directory(meta, config, output_override)
-    if write:
-        written = write_session_export(meta, conversation, stats, config, output_dir, output_format)
-    else:
-        written = []
+    main_path = build_output_path(output_dir, meta["id"], meta["time_created"], "md").with_suffix("")
+    sub_dir = f"{main_path.name}_subagents"
+
+    # Full ids: subagents started together share a timestamp and an id prefix.
+    subagents = [{"path": f"{sub_dir}/{m['id']}", "title": m["title"] or m["id"]} for m, _, _ in children]
+    written = write_session_export(main_path, meta, conversation, stats, config, output_format, subagents)
+    for child_meta, child_conversation, child_stats in children:
+        written += write_session_export(
+            output_dir / sub_dir / child_meta["id"],
+            child_meta, child_conversation, child_stats, config, output_format)
     return {"meta": meta, "stats": stats, "output_dir": output_dir, "written": written}
 
 
@@ -1716,6 +1908,7 @@ def main():
         if not row:
             print(f"Session not found: {args.session}", file=sys.stderr)
             return 1
+        row = root_sessions(conn, [row])[0]
         result = export_one(conn, row, config, args.output, output_format)
         if not result:
             print(f"Session has no content: {args.session}", file=sys.stderr)
@@ -1724,12 +1917,15 @@ def main():
         index_dir = result["output_dir"]
     elif args.all or args.index or since_ts is not None or args.project:
         rows = list_sessions(conn, since=since_ts, project_filter=args.project)
+        index_only = args.index and not args.all and since_ts is None and not args.project
+        if not index_only:
+            rows = root_sessions(conn, rows)
         if args.limit:
             rows = rows[: args.limit]
         if not rows:
             print("No sessions found matching the criteria.", file=sys.stderr)
             return 1
-        if args.index and not args.all and since_ts is None and not args.project:
+        if index_only:
             # Just list sessions for the index without re-exporting
             for row in rows:
                 meta, conversation, stats = parse_session(conn, row, config)
@@ -1748,7 +1944,7 @@ def main():
         if not rows:
             print("No sessions found in the database.", file=sys.stderr)
             return 1
-        result = export_one(conn, rows[0], config, args.output, output_format)
+        result = export_one(conn, root_sessions(conn, rows[:1])[0], config, args.output, output_format)
         if not result:
             print("Latest session has no content.", file=sys.stderr)
             return 1
@@ -1760,7 +1956,7 @@ def main():
         if not rows:
             print("No sessions found in the database.", file=sys.stderr)
             return 1
-        result = export_one(conn, rows[0], config, args.output, output_format)
+        result = export_one(conn, root_sessions(conn, rows[:1])[0], config, args.output, output_format)
         if result:
             exported.append(result)
             index_dir = result["output_dir"]
@@ -1777,5 +1973,17 @@ def main():
     return 0
 
 
+def run():
+    try:
+        return main()
+    except (UnsupportedDatabase, sqlite3.OperationalError) as e:
+        if isinstance(e, UnsupportedDatabase) or "no such" in str(e):
+            print(f"Unrecognised OpenCode database format ({e}). "
+                  "OpenCode may have changed it; this exporter needs updating.", file=sys.stderr)
+        else:
+            print(f"Could not read the OpenCode database: {e}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run())

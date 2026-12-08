@@ -9,6 +9,7 @@ Exports [OpenCode](https://opencode.ai) sessions to self-contained HTML and Mark
 - **Dark/Light toggle** - Switch themes with one click (preference saved in browser)
 - **Session statistics** - Duration, message counts, token breakdown, cost, top tools
 - **Per-session token stats** - Input / output / reasoning / cache read / cache write tokens
+- **Subagent transcripts** - Exported to `<main page name>_subagents/` and linked from the main page
 - **Cost tracking** - Per-session cost from the OpenCode database
 - **Collapsible tool calls** - See tool inputs and outputs without clutter (error status highlighted)
 - **Collapsible reasoning blocks** - Opt-in via `include_reasoning` for thinking models
@@ -155,7 +156,11 @@ See the [main README](../README.md) for full configuration options.
 
 ## How it works
 
-OpenCode stores data in a SQLite database at `~/.local/share/opencode/opencode.db` with three key tables:
+OpenCode stores data in a SQLite database at `~/.local/share/opencode/opencode.db` in one of two formats. The script reads both and lists each session once.
+
+OpenCode 2: `session_v2` (metadata), `session_message` (one row per message) and `session_part` (assistant text, reasoning and tool calls).
+
+OpenCode 1:
 
 - `session` — top-level conversation metadata (id, title, directory, `tokens_*`, `cost`, `model` JSON, timestamps)
 - `message` — per-turn row; `data` JSON holds `role`, `agent`, `modelID`, `path.cwd`, `tokens`, etc.
